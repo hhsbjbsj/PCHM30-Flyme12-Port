@@ -1,0 +1,47 @@
+name: Build PCHM30 Flyme 12.7.0.0A EROFS ROM
+
+on:
+  workflow_dispatch:
+    inputs:
+      flyme_key:
+        description: "Official Meizu Flyme download key or direct URL (default: Meizu 21 Note Flyme 12.7.0.0A)"
+        required: true
+        default: "yTb66oi6"
+      erofs_comp:
+        description: "mkfs.erofs compression"
+        required: false
+        default: "-zlz4hc,9"
+
+jobs:
+  build-flyme12:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y erofs-utils secilc e2fsprogs python3 attr
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Build Flyme 12.7.0.0A single-partition EROFS system image
+        env:
+          EROFS_COMP: ${{ github.event.inputs.erofs_comp }}
+        run: |
+          mkdir -p out
+          sudo EROFS_COMP="$EROFS_COMP" bash scripts/build_flyme12_erofs.sh \
+            "${{ github.event.inputs.flyme_key }}" \
+            pchm30_assets \
+            out
+          ls -lh out/
+
+      - name: Upload build report
+        uses: actions/upload-artifact@v4
+        with:
+          name: pchm30-flyme12-build-report
+          path: out/build-report.txt
