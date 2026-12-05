@@ -697,11 +697,12 @@ def fix_dex_hashes(buf: bytearray) -> int:
 patched_total = 0
 fp_aidl_patched = 0
 auth_hidl_patched = 0
+bright_patched = 0
 new_entries = []
 with zipfile.ZipFile(jar_path, "r") as zin:
     for info in zin.infolist():
         data = zin.read(info.filename)
-        if info.filename.endswith(".dex") and (b"Lvendor/meizu/" in data or b"Lvendor/awa/" in data or b"Before:getDeclaredInstances" in data or b"Lcom/android/server/biometrics/AuthService;" in data):
+        if info.filename.endswith(".dex") and (b"Lvendor/meizu/" in data or b"Lvendor/awa/" in data or b"Before:getDeclaredInstances" in data or b"Lcom/android/server/biometrics/AuthService;" in data or b"LocalDisplayDevice$1;" in data):
             buf = bytearray(data)
             str_sz, str_off = struct.unpack_from("<II", buf, 56)
             typ_sz, typ_off = struct.unpack_from("<II", buf, 64)
@@ -723,11 +724,14 @@ with zipfile.ZipFile(jar_path, "r") as zin:
                 is_meizu_hal = (cname.startswith("Lvendor/meizu/") or cname.startswith("Lvendor/awa/")) and "$" not in cname
                 is_fp_svc = (cname == "Lcom/android/server/biometrics/sensors/fingerprint/FingerprintService;")
                 is_auth_svc = (cname == "Lcom/android/server/biometrics/AuthService;")
-                if not (is_meizu_hal or is_fp_svc or is_auth_svc):
+                is_local_disp = (cname == "Lcom/android/server/display/LocalDisplayAdapter$LocalDisplayDevice$1;")
+                if not (is_meizu_hal or is_fp_svc or is_auth_svc or is_local_disp):
                     continue
                 off = cdoff
                 sf, off = uleb(buf, off); if_, off = uleb(buf, off); dm, off = uleb(buf, off); vm, off = uleb(buf, off)
                 for _ in range(sf + if_): _, off = uleb(buf, off); _, off = uleb(buf, off)
+                b2b_mid = None
+                set_disp_co = None
                 for cnt in (dm, vm):
                     mid = 0
                     for _ in range(cnt):
@@ -735,7 +739,11 @@ with zipfile.ZipFile(jar_path, "r") as zin:
                         _, off = uleb(buf, off); co, off = uleb(buf, off)
                         if not co: continue
                         mname = get_method_name(mid)
-                        if is_meizu_hal and mname == "getService":
+                        if is_local_disp and mname == "brightnessToBacklight":
+                            b2b_mid = mid
+                        elif is_local_disp and mname == "setDisplayBrightness":
+                            set_disp_co = co
+                        elif is_meizu_hal and mname == "getService":
                             regs, ins, outs, tries, _, icnt = struct.unpack_from("<HHHHII", buf, co)
                             if regs >= 1 and tries == 0 and icnt >= 2:
                                 struct.pack_into("<HH", buf, co + 16, 0x0012, 0x0011)  # const/4 v0,0; return-object v0
@@ -767,6 +775,17 @@ with zipfile.ZipFile(jar_path, "r") as zin:
                                     auth_hidl_patched += 1
                                     patched_here += 1
                                     print(f"  [PASS] Patched AuthService.{mname}: force HIDL fingerprint registration (bypass BuildExt.IS_MARS gate!)")
+                if is_local_disp and b2b_mid is not None and set_disp_co is not None:
+                    # Restore AOSP this.brightnessToBacklight(v10/v11) at @98 & @102 instead of Meizu brightnessFloatToBacklight()
+                    # so DisplayDeviceConfig's mBrightnessToBacklightSpline enforces the 0.036 min LCD backlight floor (fixes min brightness black screen!)
+                    u98, m98, r98 = struct.unpack_from("<HHH", buf, set_disp_co + 16 + 98 * 2)
+                    u102, m102, r102 = struct.unpack_from("<HHH", buf, set_disp_co + 16 + 102 * 2)
+                    assert u98 == 0x1071 and r98 == 0x000a and u102 == 0x1071 and r102 == 0x000b, f"[FATAL] Unexpected setDisplayBrightness @98/@102"
+                    struct.pack_into("<HHH", buf, set_disp_co + 16 + 98 * 2, 0x2070, b2b_mid, 0x00a9)   # invoke-direct {v9, v10}, brightnessToBacklight
+                    struct.pack_into("<HHH", buf, set_disp_co + 16 + 102 * 2, 0x2070, b2b_mid, 0x00b9)  # invoke-direct {v9, v11}, brightnessToBacklight
+                    bright_patched += 1
+                    patched_here += 1
+                    print(f"  [PASS] Patched LocalDisplayDevice$1.setDisplayBrightness() @98/@102 -> this.brightnessToBacklight(mid=0x{b2b_mid:x}) (fixes min brightness black screen!)")
             if patched_here:
                 adler = fix_dex_hashes(buf)
                 print(f"  [PASS] Patched {patched_here} methods in {info.filename} (adler32=0x{adler:08x})")
@@ -774,7 +793,7 @@ with zipfile.ZipFile(jar_path, "r") as zin:
                 data = bytes(buf)
         new_entries.append((info, data))
 
-assert patched_total >= 7 and fp_aidl_patched == 1 and auth_hidl_patched == 1, f"[FATAL] Expected >=7 patches & 1/1 FP patches, got {patched_total}/{fp_aidl_patched}/{auth_hidl_patched}"
+assert patched_total >= 8 and fp_aidl_patched == 1 and auth_hidl_patched == 1 and bright_patched == 1, f"[FATAL] Expected >=8 patches & 1/1/1, got {patched_total}/{fp_aidl_patched}/{auth_hidl_patched}/{bright_patched}"
 tmp_jar = jar_path.with_suffix(".jar.tmp")
 with zipfile.ZipFile(tmp_jar, "w") as zout:
     for info, data in new_entries:
