@@ -93,7 +93,7 @@ for pat in "com.qualcomm.location" "SnapdragonSVA" "StarryCarLink" "AutoCoreLaun
            "WPS_Meizu_Version" "UPTsmService" "MeizuIot" "Linkpc" "StarryNet" "FlymeLinkUnion" \
            "TWS" "Camera" "SpeechServicesByGoogle" "TalkBack" "RideModeAudio" \
            "MzUpdate" "MzPay" "Feedback" "MzSetupWizard" "NfcNci" "NfcNci_tms" "NQNfcNci" "SecureElement" \
-           "QCC" "atfwd" "LogReport"; do
+           "QCC" "atfwd" "LogReport" "qcrilmsgtunnel"; do
   find "$SYS_DIR/app" "$SYS_DIR/priv-app" \
        "$SYSEXT_DIR/app" "$SYSEXT_DIR/priv-app" \
        "$PROD_DIR/app" "$PROD_DIR/priv-app" \
@@ -978,6 +978,80 @@ PY
 chmod 0644 "$SYSEXT_DIR/framework/qti-telephony-common.jar"
 rm -f "$SYSEXT_DIR/framework/oat/arm/qti-telephony-common."* \
       "$SYSEXT_DIR/framework/oat/arm64/qti-telephony-common."*
+
+# 4.8d Patch /system_ext/framework/qcrilhook.jar: short-circuit QcRilHook.sendRilOemHookMsg() -> -1 (RIL_E_RADIO_NOT_AVAILABLE)
+# Android 16 qcrilmsgtunnel expects AIDL IQtiOemHook missing on Android 11 /vendor qcrild, causing ANY OEM RIL hook
+# (qcRilGetIccIdForPhone, qcRilSet5GMode, etc.) to hang com.android.phone main thread forever (18s ANR crash loop)!
+echo "=== Patching qcrilhook.jar (short-circuit blocking sendOemRilRequestRaw IPC) ==="
+python3 - "$SYSEXT_DIR/framework/qcrilhook.jar" <<'PY'
+import hashlib, pathlib, struct, sys, zipfile, zlib
+
+jar_p = pathlib.Path(sys.argv[1])
+def uleb(buf, pos):
+    res, shift = 0, 0
+    while True:
+        b = buf[pos]; pos += 1
+        res |= (b & 0x7F) << shift
+        if not (b & 0x80): return res, pos
+        shift += 7
+
+patched = 0
+entries = []
+with zipfile.ZipFile(jar_p, "r") as zin:
+    for info in zin.infolist():
+        data = zin.read(info.filename)
+        if info.filename.endswith(".dex") and b"Lcom/qualcomm/qcrilhook/QcRilHook;" in data:
+            buf = bytearray(data)
+            str_sz, str_off = struct.unpack_from("<II", buf, 56)
+            typ_sz, typ_off = struct.unpack_from("<II", buf, 64)
+            mth_sz, mth_off = struct.unpack_from("<II", buf, 88)
+            cls_sz, cls_off = struct.unpack_from("<II", buf, 96)
+            def get_str(i):
+                o = struct.unpack_from("<I", buf, str_off + i * 4)[0]
+                _, p = uleb(buf, o)
+                return bytes(buf[p:buf.find(b"\x00", p)]).decode("utf-8", "replace")
+            def get_type(i): return get_str(struct.unpack_from("<I", buf, typ_off + i * 4)[0])
+            def get_mname(i): return get_str(struct.unpack_from("<HHI", buf, mth_off + i * 8)[2])
+            for i in range(cls_sz):
+                cidx, _, _, _, _, _, cdoff, _ = struct.unpack_from("<IIIIIIII", buf, cls_off + i * 32)
+                if not cdoff or get_type(cidx) != "Lcom/qualcomm/qcrilhook/QcRilHook;":
+                    continue
+                off = cdoff
+                sf, off = uleb(buf, off); if_, off = uleb(buf, off); dm, off = uleb(buf, off); vm, off = uleb(buf, off)
+                for _ in range(sf + if_): _, off = uleb(buf, off); _, off = uleb(buf, off)
+                for cnt in (dm, vm):
+                    mid = 0
+                    for _ in range(cnt):
+                        d, off = uleb(buf, off); mid += d
+                        _, off = uleb(buf, off); co, off = uleb(buf, off)
+                        if not co or get_mname(mid) != "sendRilOemHookMsg": continue
+                        regs, _, _, _, _, icnt = struct.unpack_from("<HHHHII", buf, co)
+                        if icnt == 180:
+                            u35, _, u37, u38 = struct.unpack_from("<HHHH", buf, co + 16 + 35 * 2)
+                            assert u35 == 0x4072 and u38 == 0x030a, f"Unexpected sendRilOemHookMsg @35/@38: {u35:#x}/{u38:#x}"
+                            struct.pack_into("<HHHH", buf, co + 16 + 35 * 2, 0xf312, 0x0000, 0x0000, 0x0000)  # const/4 v3, -1; nop x3
+                            patched += 1
+                            print("  [PASS] Patched QcRilHook.sendRilOemHookMsg() @35..@38 -> const/4 v3, -1 (eliminates com.android.phone ANR loop!)")
+            if patched:
+                buf[12:32] = hashlib.sha1(buf[32:]).digest()
+                adler = zlib.adler32(buf[12:]) & 0xFFFFFFFF
+                struct.pack_into("<I", buf, 8, adler)
+                data = bytes(buf)
+        entries.append((info, data))
+
+assert patched == 1, f"[FATAL] Expected 1 QcRilHook patch, got {patched}"
+tmp = jar_p.with_suffix(".jar.tmp")
+with zipfile.ZipFile(tmp, "w") as zout:
+    for info, data in entries:
+        zi = zipfile.ZipInfo(info.filename, date_time=(2009, 1, 1, 0, 0, 0))
+        zi.compress_type = zipfile.ZIP_STORED if info.filename.endswith(".dex") else info.compress_type
+        zi.external_attr = info.external_attr
+        zout.writestr(zi, data)
+tmp.replace(jar_p)
+PY
+chmod 0644 "$SYSEXT_DIR/framework/qcrilhook.jar"
+rm -f "$SYSEXT_DIR/framework/oat/arm/qcrilhook."* \
+      "$SYSEXT_DIR/framework/oat/arm64/qcrilhook."*
 
 echo "===== 5. PATCHING FLYME 12 & PCHM30 ANDROID 16 PROPERTIES ====="
 python3 - "$WORK/merged" "$SYS_DIR" "$PROD_DIR" <<'PY'
