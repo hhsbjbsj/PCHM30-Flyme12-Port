@@ -896,6 +896,89 @@ PY
 chmod 0644 "$SYSEXT_DIR/etc/pchm30/service-wifi.jar"
 rm -f "$SYS_DIR/framework/oat/arm64/apex@com.android.wifi@javalib@service-wifi.jar@classes."*
 
+# 4.8c Patch /system_ext/framework/qti-telephony-common.jar: no-op QtiRilInterface.qcRilSet5GMode() & qcRilSetCellLock5G()
+# OPPO A11x (SM6125) is a 4G LTE modem; Meizu's MzSubscriptionManagerService calls qcRilSet5GMode() on com.android.phone main thread,
+# deadlocking forever on qcrilmsgtunnel Binder IPC and causing com.android.phone + SystemUI ANRs every ~18 seconds!
+echo "=== Patching qti-telephony-common.jar (no-op 5G RIL hook on 4G SM6125 modem) ==="
+python3 - "$SYSEXT_DIR/framework/qti-telephony-common.jar" <<'PY'
+import hashlib, pathlib, struct, sys, zipfile, zlib
+
+jar_p = pathlib.Path(sys.argv[1])
+def uleb(buf, pos):
+    res, shift = 0, 0
+    while True:
+        b = buf[pos]; pos += 1
+        res |= (b & 0x7F) << shift
+        if not (b & 0x80): return res, pos
+        shift += 7
+
+patched = 0
+entries = []
+with zipfile.ZipFile(jar_p, "r") as zin:
+    for info in zin.infolist():
+        data = zin.read(info.filename)
+        if info.filename.endswith(".dex") and b"Lcom/qualcomm/qti/internal/telephony/QtiRilInterface;" in data:
+            buf = bytearray(data)
+            str_sz, str_off = struct.unpack_from("<II", buf, 56)
+            typ_sz, typ_off = struct.unpack_from("<II", buf, 64)
+            mth_sz, mth_off = struct.unpack_from("<II", buf, 88)
+            cls_sz, cls_off = struct.unpack_from("<II", buf, 96)
+            def get_str(i):
+                o = struct.unpack_from("<I", buf, str_off + i * 4)[0]
+                _, p = uleb(buf, o)
+                return bytes(buf[p:buf.find(b"\x00", p)]).decode("utf-8", "replace")
+            def get_type(i): return get_str(struct.unpack_from("<I", buf, typ_off + i * 4)[0])
+            def get_mname(i): return get_str(struct.unpack_from("<HHI", buf, mth_off + i * 8)[2])
+            for i in range(cls_sz):
+                cidx, _, _, _, _, _, cdoff, _ = struct.unpack_from("<IIIIIIII", buf, cls_off + i * 32)
+                if not cdoff or get_type(cidx) != "Lcom/qualcomm/qti/internal/telephony/QtiRilInterface;":
+                    continue
+                off = cdoff
+                sf, off = uleb(buf, off); if_, off = uleb(buf, off); dm, off = uleb(buf, off); vm, off = uleb(buf, off)
+                for _ in range(sf + if_): _, off = uleb(buf, off); _, off = uleb(buf, off)
+                for cnt in (dm, vm):
+                    mid = 0
+                    for _ in range(cnt):
+                        d, off = uleb(buf, off); mid += d
+                        _, off = uleb(buf, off); co, off = uleb(buf, off)
+                        if not co: continue
+                        mn = get_mname(mid)
+                        if mn == "qcRilSet5GMode":
+                            regs, _, _, tries, _, icnt = struct.unpack_from("<HHHHII", buf, co)
+                            assert regs >= 1 and tries == 0 and icnt >= 2
+                            struct.pack_into("<HH", buf, co + 16, 0x0012, 0x000f)  # const/4 v0,0; return v0
+                            for k in range(2, icnt): struct.pack_into("<H", buf, co + 16 + k * 2, 0x0000)
+                            patched += 1
+                            print("  [PASS] Stubbed QtiRilInterface.qcRilSet5GMode() -> 0")
+                        elif mn == "qcRilSetCellLock5G":
+                            regs, _, _, tries, _, icnt = struct.unpack_from("<HHHHII", buf, co)
+                            assert tries == 0 and icnt >= 1
+                            struct.pack_into("<H", buf, co + 16, 0x000e)  # return-void
+                            for k in range(1, icnt): struct.pack_into("<H", buf, co + 16 + k * 2, 0x0000)
+                            patched += 1
+                            print("  [PASS] Stubbed QtiRilInterface.qcRilSetCellLock5G() -> void")
+            if patched:
+                buf[12:32] = hashlib.sha1(buf[32:]).digest()
+                adler = zlib.adler32(buf[12:]) & 0xFFFFFFFF
+                struct.pack_into("<I", buf, 8, adler)
+                data = bytes(buf)
+        entries.append((info, data))
+
+assert patched >= 1, f"[FATAL] Expected >=1 QtiRilInterface 5G patches, got {patched}"
+tmp = jar_p.with_suffix(".jar.tmp")
+with zipfile.ZipFile(tmp, "w") as zout:
+    for info, data in entries:
+        zi = zipfile.ZipInfo(info.filename, date_time=(2009, 1, 1, 0, 0, 0))
+        zi.compress_type = zipfile.ZIP_STORED if info.filename.endswith(".dex") else info.compress_type
+        zi.external_attr = info.external_attr
+        zout.writestr(zi, data)
+tmp.replace(jar_p)
+print(f"  [PASS] Rebuilt qti-telephony-common.jar ({patched} 5G RIL hooks neutered)")
+PY
+chmod 0644 "$SYSEXT_DIR/framework/qti-telephony-common.jar"
+rm -f "$SYSEXT_DIR/framework/oat/arm/qti-telephony-common."* \
+      "$SYSEXT_DIR/framework/oat/arm64/qti-telephony-common."*
+
 echo "===== 5. PATCHING FLYME 12 & PCHM30 ANDROID 16 PROPERTIES ====="
 python3 - "$WORK/merged" "$SYS_DIR" "$PROD_DIR" <<'PY'
 import sys
@@ -985,7 +1068,7 @@ sys_overrides = {
     "debug.sf.disable_backpressure": "1",
     "debug.sf.show_refresh_rate_overlay_te_fps": "0",
     "ro.hwui.render_ahead": "1",
-    "ro.sf.blurs_are_expensive": "0",
+    "ro.sf.blurs_are_expensive": "1",
     "ro.surface_flinger.supports_background_blur": "1",
     "persist.sys.sf.disable_blurs": "0",
     "persist.sys.enable_blur_cache": "true",
